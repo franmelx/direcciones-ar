@@ -307,6 +307,28 @@ function prediction(
     },
   };
 }
+/** Choices offered per search when the sources have them. */
+export const MIN_RESULTS = 3;
+/** Drop repeats of the same place (within ~40 m), keeping the first. */
+function distinct<T extends Unranked>(results: T[]): T[] {
+  const kept: T[] = [];
+  for (const r of results) {
+    const p = coordinates(r.lat, r.lng);
+    if (
+      kept.some((k) => {
+        const q = coordinates(k.lat, k.lng);
+        if (!p || !q) return !p && !q && k.label === r.label;
+        return (
+          Math.abs(q.lat - p.lat) < 0.0004 &&
+          Math.abs(q.lng - p.lng) < 0.0004 * 1.2
+        );
+      })
+    )
+      continue;
+    kept.push(r);
+  }
+  return kept;
+}
 export function rank(
   results: (Unranked | null)[],
   input: NormalizedInput,
@@ -959,6 +981,9 @@ export function createGeocoder(options: Options = {}): Geocoder {
     // not spend it; free sources answer when it fails, finds nothing or the
     // daily budget is spent, exactly as without a key.
     let googleStatus: { name: string; status: string } | null = null;
+    // Google answers alone when it gives enough choices; otherwise its
+    // matches go first and the free sources complete the list.
+    let googleFirst: (Ranked & Candidate)[] = [];
     if (googleKey && (kind !== "suggest" || input.number)) {
       try {
         const found = (
@@ -981,7 +1006,9 @@ export function createGeocoder(options: Options = {}): Geocoder {
             (r): r is Ranked & Candidate => coordinates(r.lat, r.lng) !== null,
           );
           // Everything discarded (e.g. another province): ask the free sources.
-          if (located.length) return {
+          if (located.length && kind !== "reverse" && located.length < MIN_RESULTS)
+            googleFirst = located;
+          else if (located.length) return {
             ...(kind === "suggest"
               ? {
                   predictions: located.map((r) => ({
@@ -1176,6 +1203,35 @@ export function createGeocoder(options: Options = {}): Geocoder {
               score: r.precision === "region" ? 0 : 10,
             }))
             .sort((a, b) => b.score - a.score);
+    if (kind !== "reverse") {
+      const precise = (r: Ranked) =>
+        r.precision !== "locality" && r.precision !== "region";
+      const pool: Ranked[] = [
+        ...googleFirst.filter(precise),
+        ...candidates,
+        ...googleFirst.filter((r) => !precise(r)),
+      ];
+      // Still short: the same street and door in other localities, after
+      // the matches (flagged city_mismatch), so the user can pick.
+      if (
+        distinct(pool).length < MIN_RESULTS &&
+        kind === "search" &&
+        georefUrl &&
+        input.city &&
+        input.number
+      ) {
+        try {
+          pool.push(
+            ...rank(await georef({ ...input, city: "" }), input).filter(
+              (r) => !r.warnings.includes("street_mismatch"),
+            ),
+          );
+        } catch {
+          // Optional extra choices; the answer stands without them.
+        }
+      }
+      candidates.splice(0, candidates.length, ...distinct(pool));
+    }
     const unavailable =
       !providers.length || providers.every((p) => p.status !== "ok");
     return {

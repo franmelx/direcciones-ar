@@ -412,7 +412,8 @@ test("AMBA entity ID disambiguates the identically named census locality", async
             { id: "0656801004", nombre: "Morón" },
           ],
         });
-      locality = url.searchParams.get("localidad");
+      // The first lookup is the one for the requested locality.
+      locality ??= url.searchParams.get("localidad");
       return response({
         direcciones: [
           fixture({
@@ -891,8 +892,9 @@ test("Google is the primary source with a private key, Argentina only and explic
   assert.equal(c.address.postcode, "B1842");
   assert.equal(c.requiresConfirmation, true);
   assert.ok(c.warnings.includes("street_mismatch"), "renamed street is flagged");
-  assert.deepEqual(r.providers, [{ name: "google", status: "ok" }]);
-  assert.equal(urls.length, 1);
+  // Fewer than three Google matches: the free sources complete the list.
+  assert.deepEqual(r.providers[0], { name: "google", status: "ok" });
+  assert.equal(urls.filter((u) => u.hostname === "maps.googleapis.com").length, 1);
   assert.equal(urls[0].pathname, "/maps/api/geocode/json");
   assert.equal(urls[0].searchParams.get("components"), "country:AR");
   assert.equal(urls[0].searchParams.get("key"), "synthetic-google-key");
@@ -1133,4 +1135,32 @@ test("a malformed requests-per-minute keeps the default limit", async () => {
   } finally {
     server.close();
   }
+});
+
+test("Google matches go first and the free sources complete at least three choices", async () => {
+  const pba = { provincia: { id: "06", nombre: "Buenos Aires" } };
+  const g = createGeocoder({
+    googleKey: "synthetic-google-key",
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async (url) => {
+      if (url.hostname === "maps.googleapis.com")
+        return response({ status: "OK", results: [googleResult()] });
+      if (url.pathname.endsWith("/localidades"))
+        return response({ localidades: [] });
+      const inCity = url.searchParams.get("localidad");
+      return response({
+        direcciones: inCity
+          ? [fixture({ ...pba, ubicacion: { lat: -34.7, lon: -58.5 }, localidad_censal: { nombre: "Monte Grande" } })]
+          : [
+              fixture({ ...pba, ubicacion: { lat: -33.9, lon: -60.5 }, localidad_censal: { nombre: "Pergamino" } }),
+              fixture({ ...pba, ubicacion: { lat: -34.5, lon: -58.6 }, localidad_censal: { nombre: "San Fernando" } }),
+            ],
+      });
+    },
+  });
+  const r = await g.search({ query: "Corrientes 1234", city: "Monte Grande", province: "Buenos Aires" });
+  assert.ok(r.candidates.length >= 3, `${r.candidates.length} choices`);
+  assert.equal(r.candidates[0].provider, "google");
+  assert.ok(r.candidates.slice(1).every((c) => c.provider === "georef"));
 });
