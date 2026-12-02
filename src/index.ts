@@ -1220,8 +1220,11 @@ export function createGeocoder(options: Options = {}): Geocoder {
             }))
             .sort((a, b) => b.score - a.score);
     if (kind !== "reverse") {
+      // A Google door in the requested locality leads; a Google street or
+      // area (or another locality) goes after the free sources' doors.
       const precise = (r: Ranked) =>
-        r.precision !== "locality" && r.precision !== "region";
+        ["address", "interpolated", "intersection"].includes(r.precision) &&
+        !r.warnings.includes("city_mismatch");
       const pool: Ranked[] = [
         ...googleFirst.filter(precise),
         ...candidates,
