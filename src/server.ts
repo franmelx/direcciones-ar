@@ -6,7 +6,7 @@ import { createHandler } from "./http";
 const secret = (name: string) => {
   const file = process.env[`${name}_FILE`];
   if (file) return fs.readFileSync(file, "utf8").trim() || undefined;
-  return process.env[name] || undefined;
+  return process.env[name]?.trim() || undefined;
 };
 const handler = createHandler({
   googleKey: secret("GOOGLE_MAPS_API_KEY"),

@@ -100,7 +100,7 @@ const comparable = (v: unknown) =>
     .replace(/\s+/g, " ")
     .trim();
 const isCaba = (v: unknown) =>
-  /^(caba|capital federal|ciudad autonoma de buenos aires|ciudad de buenos aires|02)$/.test(
+  /^(caba|capital federal|(ciudad|cdad\.?) autonoma de buenos aires|ciudad de buenos aires|02)$/.test(
     fold(v),
   );
 function provinceName(v: unknown) {
@@ -461,6 +461,18 @@ export function createGeocoder(options: Options = {}): Geocoder {
     params: Record<string, string | number | null | undefined>,
   ): Promise<T> {
     if (!base) throw new GeocodingError("provider_unavailable", 503);
+    if (provider === "google") {
+      // Spend control: past the daily budget the free sources answer alone.
+      // Checked before the rate gate so an exhausted budget adds no latency.
+      const day = Math.floor(Date.now() / 86400000);
+      if (day !== googleDay) {
+        googleDay = day;
+        googleCalls = 0;
+      }
+      if (googleCalls >= googleDailyLimit)
+        throw new GeocodingError("provider_budget_exhausted", 503);
+      googleCalls++;
+    }
     const deadline = Date.now() + timeoutMs;
     const gate = gates.get(provider) || { next: 0, waiting: 0 };
     if (gate.waiting >= 12) throw new GeocodingError("provider_busy", 503);
@@ -484,17 +496,6 @@ export function createGeocoder(options: Options = {}): Geocoder {
         if (photonCalls >= 200)
           throw new GeocodingError("provider_budget_exhausted", 503);
         photonCalls++;
-      }
-      if (provider === "google") {
-        // Spend control: past the daily budget the free sources answer alone.
-        const day = Math.floor(Date.now() / 86400000);
-        if (day !== googleDay) {
-          googleDay = day;
-          googleCalls = 0;
-        }
-        if (googleCalls >= googleDailyLimit)
-          throw new GeocodingError("provider_budget_exhausted", 503);
-        googleCalls++;
       }
       const response = await fetcher(url, {
         headers: {
@@ -851,6 +852,13 @@ export function createGeocoder(options: Options = {}): Geocoder {
         return short ? c?.short_name : c?.long_name;
       };
       if (part("country", true) !== "AR") return null;
+      // "Argentina" as a whole is Google's answer when it found nothing useful.
+      if (
+        r.types?.includes("country") ||
+        !(part("route") || part("locality") || part("sublocality") ||
+          part("administrative_area_level_2") || part("administrative_area_level_1"))
+      )
+        return null;
       const locationType = r.geometry?.location_type;
       const number = part("street_number");
       const street = part("route");
@@ -955,7 +963,8 @@ export function createGeocoder(options: Options = {}): Geocoder {
           const located = candidates.filter(
             (r): r is Ranked & Candidate => coordinates(r.lat, r.lng) !== null,
           );
-          return {
+          // Everything discarded (e.g. another province): ask the free sources.
+          if (located.length) return {
             ...(kind === "suggest"
               ? {
                   predictions: located.map((r) => ({
@@ -970,11 +979,11 @@ export function createGeocoder(options: Options = {}): Geocoder {
                   })),
                 }
               : {}),
-            status: located.length ? "ok" : "not_found",
+            status: "ok",
             candidates: located,
             providers: [googleStatus],
             requiresConfirmation: true,
-            warnings: located.length ? [] : ["select_on_map"],
+            warnings: [],
           };
         }
       } catch (error) {
@@ -1178,7 +1187,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
       providers,
       requiresConfirmation: true,
       warnings: [
-        ...(providers.some((p) => p.status !== "ok")
+        ...(providers.some((p) => p.status === "unavailable")
           ? ["partial_provider_failure"]
           : []),
         ...(!candidates.length ? ["select_on_map"] : []),
@@ -1200,8 +1209,15 @@ export function createGeocoder(options: Options = {}): Geocoder {
     if (pending.size >= 32) throw new GeocodingError("service_busy", 503);
     const request = run()
       .then((value) => {
+        // Google Maps Platform terms forbid caching its content: only
+        // answers from the free sources are kept.
+        const fromGoogle =
+          "providers" in value &&
+          value.providers.some((p) => p.name === "google" && p.status === "ok") &&
+          ("candidates" in value ? value.candidates.some((c) => c.provider === "google") : false);
         if (
           value.status !== "unavailable" &&
+          !fromGoogle &&
           !value.warnings?.includes("partial_provider_failure")
         ) {
           if (cache.size >= (options.cacheSize ?? 300))

@@ -51,7 +51,7 @@ if (window.L) {
 } else
   status.textContent =
     "No se pudo cargar el mapa. Podés buscar y ver las coordenadas; recargá para volver a intentarlo.";
-function choose(lat: number, lng: number, label: string) {
+function choose(lat: number, lng: number, label: string, onMap = true) {
   cancelSearch();
   if (
     !Number.isFinite(lat) ||
@@ -71,8 +71,14 @@ function choose(lat: number, lng: number, label: string) {
   confirmation.disabled = false;
   output.textContent = "";
   results.replaceChildren();
-  status.textContent = "Revisá el punto antes de confirmar.";
-  if (map) {
+  status.textContent = onMap
+    ? "Revisá el punto antes de confirmar."
+    : "Resultado de Google: los términos de Google no permiten mostrarlo sobre este mapa (OpenStreetMap). Revisá las coordenadas.";
+  if (map && !onMap && marker) {
+    map.removeLayer(marker);
+    marker = null;
+  }
+  if (map && onMap) {
     if (!marker) {
       marker = L.marker([lat, lng], { draggable: true }).addTo(map);
       marker.on("dragend", () => {
@@ -148,7 +154,8 @@ async function request(operation: "search" | "suggest") {
           return;
         }
         if (item.lat === null || item.lng === null) return;
-        choose(item.lat, item.lng, item.label);
+        // Google results may only be drawn on a Google map.
+        choose(item.lat, item.lng, item.label, item.provider !== "google");
         map?.setView(
           [item.lat, item.lng],
           ["locality", "region"].includes(item.precision) ? 12 : 17,

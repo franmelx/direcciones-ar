@@ -1013,3 +1013,115 @@ test("Google reverse returns a pin to confirm; partial autocomplete does not spe
   await g.suggest({ query: "Santam", city: "Monte Grande" });
   assert.ok(urls.every((u) => u.hostname !== "maps.googleapis.com"));
 });
+
+const cabaGoogle = googleResult({
+  formatted_address: "Av. Corrientes 1234, C1043 Cdad. Autónoma de Buenos Aires, Argentina",
+  address_components: [
+    { long_name: "1234", short_name: "1234", types: ["street_number"] },
+    { long_name: "Avenida Corrientes", short_name: "Av. Corrientes", types: ["route"] },
+    { long_name: "Cdad. Autónoma de Buenos Aires", short_name: "CABA", types: ["locality", "political"] },
+    { long_name: "Cdad. Autónoma de Buenos Aires", short_name: "CABA", types: ["administrative_area_level_1", "political"] },
+    { long_name: "Argentina", short_name: "AR", types: ["country", "political"] },
+  ],
+});
+const freeSources = (googleBody: unknown, calls: string[] = []) =>
+  async (url: URL) => {
+    calls.push(url.hostname);
+    if (url.hostname === "maps.googleapis.com") return response(googleBody);
+    if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+    return response({ direcciones: [fixture()] });
+  };
+
+test("Google CABA (es-419 'Cdad. Autónoma de Buenos Aires') matches a CABA search", async () => {
+  const g = createGeocoder({ googleKey: "k", usigUrl: false, minIntervalMs: 0, fetch: freeSources({ status: "OK", results: [cabaGoogle] }) });
+  const r = await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.equal(r.status, "ok");
+  assert.equal(r.candidates[0].provider, "google");
+});
+
+test("when ranking discards every Google candidate the free sources still answer", async () => {
+  const cordoba = googleResult({
+    address_components: googleResult().address_components.map((c) =>
+      c.types.includes("administrative_area_level_1")
+        ? { long_name: "Córdoba", short_name: "Córdoba", types: c.types }
+        : c,
+    ),
+  });
+  const calls: string[] = [];
+  const g = createGeocoder({ googleKey: "k", usigUrl: false, minIntervalMs: 0, fetch: freeSources({ status: "OK", results: [cordoba] }, calls) });
+  const r = await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.equal(r.status, "ok");
+  assert.equal(r.candidates[0].provider, "georef");
+  assert.ok(calls.includes("maps.googleapis.com"));
+});
+
+test("a country-only Google answer is not a location", async () => {
+  const country = {
+    formatted_address: "Argentina",
+    types: ["country", "political"],
+    partial_match: true,
+    geometry: { location: { lat: -38.4, lng: -63.6 }, location_type: "APPROXIMATE" },
+    address_components: [{ long_name: "Argentina", short_name: "AR", types: ["country", "political"] }],
+  };
+  const g = createGeocoder({ googleKey: "k", usigUrl: false, minIntervalMs: 0, fetch: freeSources({ status: "OK", results: [country] }) });
+  const r = await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.equal(r.candidates[0].provider, "georef");
+});
+
+test("Google answers are never cached (Maps Platform terms); free answers are", async () => {
+  let googleCalls = 0;
+  const g = createGeocoder({
+    googleKey: "k",
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async (url) => {
+      if (url.hostname === "maps.googleapis.com") {
+        googleCalls++;
+        return response({ status: "OK", results: [googleResult()] });
+      }
+      if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+      return response({ direcciones: [fixture()] });
+    },
+  });
+  await g.search({ query: "Rotta 500, Monte Grande" });
+  await g.search({ query: "Rotta 500, Monte Grande" });
+  assert.equal(googleCalls, 2);
+});
+
+test("an exhausted Google budget does not stop caching the free answers", async () => {
+  const georefCalls: string[] = [];
+  const g = createGeocoder({
+    googleKey: "k",
+    googleDailyLimit: 0,
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async (url) => {
+      georefCalls.push(url.pathname);
+      if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+      return response({ direcciones: [fixture()] });
+    },
+  });
+  const first = await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.ok(!first.warnings.includes("partial_provider_failure"));
+  const before = georefCalls.length;
+  await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.equal(georefCalls.length, before);
+});
+
+test("a malformed requests-per-minute keeps the default limit", async () => {
+  const handler = createHandler({
+    requestsPerMinute: Number("abc"),
+    geocoder: createGeocoder({ usigUrl: false, georefUrl: false, minIntervalMs: 0, fetch: async () => response({}) }),
+  });
+  const server = createServer((req, res) => void handler(req, res));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    let last = 0;
+    for (let i = 0; i < 41; i++)
+      last = (await fetch(`http://127.0.0.1:${port}/v1/provinces`)).status;
+    assert.equal(last, 429);
+  } finally {
+    server.close();
+  }
+});

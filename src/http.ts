@@ -16,6 +16,11 @@ import { version } from "./version";
 export function createHandler(options: HandlerOptions = {}) {
   const geocoder = options.geocoder || createGeocoder(options);
   const clients = new Map<string, { count: number; until: number }>();
+  // A malformed REQUESTS_PER_MINUTE (NaN) must not disable the limit.
+  const requestsPerMinute =
+    Number.isFinite(options.requestsPerMinute) && options.requestsPerMinute! > 0
+      ? options.requestsPerMinute!
+      : 40;
   return async function handler(
     req: IncomingMessage & { body?: unknown },
     res: ServerResponse,
@@ -75,7 +80,7 @@ export function createHandler(options: HandlerOptions = {}) {
     const bucket = clients.get(ip) || { count: 0, until: now + 60000 };
     bucket.count++;
     clients.set(ip, bucket);
-    if (bucket.count > (options.requestsPerMinute ?? 40)) {
+    if (bucket.count > requestsPerMinute) {
       res.setHeader("Retry-After", "60");
       return send(429, { error: "rate_limited" });
     }
