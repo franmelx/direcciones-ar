@@ -49,6 +49,10 @@ export interface Options {
   peliasUrl?: string | false;
   peliasKey?: string;
   maptilerKey?: string;
+  /** Server-side Google Maps Platform key (Geocoding API). Never sent to clients. */
+  googleKey?: string;
+  /** Google requests allowed per process and UTC day; free sources answer after that. Default 1000. */
+  googleDailyLimit?: number;
   timeoutMs?: number;
   minIntervalMs?: number;
   cacheSize?: number;
@@ -91,7 +95,8 @@ export type Provider =
   | "geoapify"
   | "photon"
   | "pelias"
-  | "maptiler";
+  | "maptiler"
+  | "google";
 export interface Point {
   lat: number;
   lng: number;

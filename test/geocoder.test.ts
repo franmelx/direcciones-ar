@@ -820,3 +820,196 @@ test("Turf comparison reports agreement and disagreement without averaging or cl
   );
   assert.ok(unrelated.every((c) => !c.warnings.includes("providers_disagree")));
 });
+
+const googleResult = (overrides: Record<string, unknown> = {}) => ({
+  formatted_address:
+    "Dr. Ángel Rotta 500, B1842 Monte Grande, Provincia de Buenos Aires, Argentina",
+  types: ["street_address"],
+  geometry: {
+    location: { lat: -34.8187, lng: -58.4673 },
+    location_type: "ROOFTOP",
+  },
+  address_components: [
+    { long_name: "500", short_name: "500", types: ["street_number"] },
+    { long_name: "Dr. Ángel Rotta", short_name: "Dr. Ángel Rotta", types: ["route"] },
+    { long_name: "Monte Grande", short_name: "Monte Grande", types: ["locality", "political"] },
+    {
+      long_name: "Esteban Echeverría",
+      short_name: "Esteban Echeverría",
+      types: ["administrative_area_level_2", "political"],
+    },
+    {
+      long_name: "Provincia de Buenos Aires",
+      short_name: "Provincia de Buenos Aires",
+      types: ["administrative_area_level_1", "political"],
+    },
+    { long_name: "Argentina", short_name: "AR", types: ["country", "political"] },
+    { long_name: "B1842", short_name: "B1842", types: ["postal_code"] },
+  ],
+  ...overrides,
+});
+test("Google is the primary source with a private key, Argentina only and explicit precision", async () => {
+  const urls: URL[] = [];
+  const g = createGeocoder({
+    googleKey: "synthetic-google-key",
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async (url) => {
+      urls.push(url);
+      if (url.hostname === "maps.googleapis.com")
+        return response({
+          status: "OK",
+          results: [
+            googleResult(),
+            googleResult({
+              address_components: [
+                { long_name: "Chile", short_name: "CL", types: ["country"] },
+              ],
+            }),
+          ],
+        });
+      throw new Error("free sources must not be queried when Google answers");
+    },
+  });
+  const r = await g.search({ query: "Ingeniero Rotta 500, Monte Grande" });
+  assert.equal(r.status, "ok");
+  assert.equal(r.candidates.length, 1);
+  const c = r.candidates[0];
+  assert.equal(c.provider, "google");
+  assert.equal(c.precision, "address");
+  assert.equal(c.address.city, "Monte Grande");
+  assert.equal(c.address.province, "Buenos Aires");
+  assert.equal(c.address.postcode, "B1842");
+  assert.equal(c.requiresConfirmation, true);
+  assert.ok(c.warnings.includes("street_mismatch"), "renamed street is flagged");
+  assert.deepEqual(r.providers, [{ name: "google", status: "ok" }]);
+  assert.equal(urls.length, 1);
+  assert.equal(urls[0].pathname, "/maps/api/geocode/json");
+  assert.equal(urls[0].searchParams.get("components"), "country:AR");
+  assert.equal(urls[0].searchParams.get("key"), "synthetic-google-key");
+  assert.doesNotMatch(JSON.stringify(r), /synthetic-google-key/);
+  assert.doesNotMatch(JSON.stringify(g.providers()), /synthetic-google-key/);
+  assert.equal(
+    g.providers().providers.find((p) => p.name === "google")?.enabled,
+    true,
+  );
+  assert.equal(
+    createGeocoder()
+      .providers()
+      .providers.find((p) => p.name === "google")?.enabled,
+    false,
+  );
+});
+test("Google precision: interpolated and street-level results are never presented as a door", async () => {
+  const g = createGeocoder({
+    googleKey: "k",
+    georefUrl: false,
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async () =>
+      response({
+        status: "OK",
+        results: [
+          googleResult({
+            geometry: {
+              location: { lat: -34.82, lng: -58.47 },
+              location_type: "RANGE_INTERPOLATED",
+            },
+          }),
+          googleResult({
+            types: ["route"],
+            geometry: {
+              location: { lat: -34.83, lng: -58.48 },
+              location_type: "GEOMETRIC_CENTER",
+            },
+            address_components: googleResult().address_components.filter(
+              (a) => !a.types.includes("street_number"),
+            ),
+          }),
+        ],
+      }),
+  });
+  const r = await g.search({ query: "Dr. Ángel Rotta 500, Monte Grande" });
+  assert.deepEqual(
+    r.candidates.map((c) => c.precision).sort(),
+    ["interpolated", "street"],
+  );
+});
+for (const failure of [
+  { status: "REQUEST_DENIED" },
+  { status: "OVER_QUERY_LIMIT" },
+  { status: "ZERO_RESULTS", results: [] },
+  "http_500",
+]) {
+  test(`Google ${typeof failure === "string" ? failure : failure.status} falls back to the free sources`, async () => {
+    const g = createGeocoder({
+      googleKey: "k",
+      usigUrl: false,
+      minIntervalMs: 0,
+      fetch: async (url) => {
+        if (url.hostname === "maps.googleapis.com")
+          return failure === "http_500"
+            ? new Response("", { status: 500 })
+            : response(failure);
+        if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+        return response({ direcciones: [fixture()] });
+      },
+    });
+    const r = await g.search({ query: "Av. Corrientes 1234, CABA" });
+    assert.equal(r.status, "ok");
+    assert.equal(r.candidates[0].provider, "georef");
+    assert.equal(r.providers[0].name, "google");
+    assert.equal(
+      r.providers[0].status,
+      typeof failure !== "string" && failure.status === "ZERO_RESULTS"
+        ? "ok"
+        : "unavailable",
+    );
+  });
+}
+test("Google daily budget is enforced; afterwards only the free sources answer", async () => {
+  let googleCalls = 0;
+  const g = createGeocoder({
+    googleKey: "k",
+    googleDailyLimit: 1,
+    usigUrl: false,
+    minIntervalMs: 0,
+    cacheSize: 0,
+    fetch: async (url) => {
+      if (url.hostname === "maps.googleapis.com") {
+        googleCalls++;
+        return response({ status: "OK", results: [googleResult()] });
+      }
+      if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+      return response({ direcciones: [fixture()] });
+    },
+  });
+  assert.equal((await g.search({ query: "Rotta 500, Monte Grande" })).candidates[0].provider, "google");
+  g.clearCache();
+  const second = await g.search({ query: "Av. Corrientes 1234, CABA" });
+  assert.equal(googleCalls, 1);
+  assert.equal(second.candidates[0].provider, "georef");
+  assert.deepEqual(second.providers[0], { name: "google", status: "budget_exhausted" });
+});
+test("Google reverse returns a pin to confirm; partial autocomplete does not spend Google", async () => {
+  const urls: URL[] = [];
+  const g = createGeocoder({
+    googleKey: "k",
+    usigUrl: false,
+    minIntervalMs: 0,
+    fetch: async (url) => {
+      urls.push(url);
+      if (url.hostname === "maps.googleapis.com")
+        return response({ status: "OK", results: [googleResult()] });
+      if (url.pathname.endsWith("/localidades")) return response({ localidades: [] });
+      return response({ calles: [] });
+    },
+  });
+  const r = await g.reverse({ lat: -34.8187, lng: -58.4673 });
+  assert.equal(r.candidates[0].provider, "google");
+  assert.ok(r.candidates[0].warnings.includes("confirm_pin"));
+  assert.equal(urls[0].searchParams.get("latlng"), "-34.8187,-58.4673");
+  urls.length = 0;
+  await g.suggest({ query: "Santam", city: "Monte Grande" });
+  assert.ok(urls.every((u) => u.hostname !== "maps.googleapis.com"));
+});

@@ -1,6 +1,6 @@
 {
   "name": "direcciones-ar",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Búsqueda y normalización de direcciones argentinas con precisión explícita y proveedores configurables",
   "license": "MIT",
   "main": "dist/index.js",

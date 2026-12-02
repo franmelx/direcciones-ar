@@ -7,6 +7,7 @@ import type {
   GeoapifyResponse,
   PeliasResponse,
   MapTilerResponse,
+  GoogleGeocodeResponse,
 } from "./providers";
 import type {
   Options,
@@ -44,6 +45,10 @@ type Operation = "search" | "suggest" | "reverse";
 type ExecutionInput = NormalizedInput & Partial<Point>;
 
 export const ATTRIBUTIONS = {
+  google: {
+    name: "Google",
+    url: "https://www.google.com/intl/es-419_ar/help/terms_maps/",
+  },
   pelias: {
     name: "Pelias · fuentes de la instancia configurada",
     url: "https://pelias.io/",
@@ -99,6 +104,9 @@ const isCaba = (v: unknown) =>
     fold(v),
   );
 function provinceName(v: unknown) {
+  // Google spells provinces as "Provincia de Córdoba".
+  if (/^provincia de /i.test(text(v)))
+    return provinceName(text(v).replace(/^provincia de /i, ""));
   if (
     fold(v).startsWith("tierra del fuego") ||
     fold(v) === "tdf" ||
@@ -421,6 +429,12 @@ export function createGeocoder(options: Options = {}): Geocoder {
   const geoapifyKey = options.geoapifyKey || null;
   const peliasUrl = options.peliasUrl || null;
   const maptilerKey = options.maptilerKey || null;
+  const googleKey = options.googleKey || null;
+  const googleDailyLimit = Number.isFinite(options.googleDailyLimit)
+    ? Math.max(0, options.googleDailyLimit!)
+    : 1000;
+  let googleDay = -1,
+    googleCalls = 0;
   const photonUrl = options.photonUrl || null; // Own installation or explicitly permitted provider.
   const publicPhoton =
     photonUrl && new URL(photonUrl).hostname === "photon.komoot.io";
@@ -471,12 +485,23 @@ export function createGeocoder(options: Options = {}): Geocoder {
           throw new GeocodingError("provider_budget_exhausted", 503);
         photonCalls++;
       }
+      if (provider === "google") {
+        // Spend control: past the daily budget the free sources answer alone.
+        const day = Math.floor(Date.now() / 86400000);
+        if (day !== googleDay) {
+          googleDay = day;
+          googleCalls = 0;
+        }
+        if (googleCalls >= googleDailyLimit)
+          throw new GeocodingError("provider_budget_exhausted", 503);
+        googleCalls++;
+      }
       const response = await fetcher(url, {
         headers: {
           Accept: "application/json",
           "User-Agent":
             options.userAgent ||
-            "direcciones-ar/0.4 (https://github.com/franmelx/direcciones-ar)",
+            "direcciones-ar/0.5 (https://github.com/franmelx/direcciones-ar)",
         },
         signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
         redirect: "error",
@@ -796,6 +821,66 @@ export function createGeocoder(options: Options = {}): Geocoder {
       });
     });
   }
+  async function google(kind: "search" | "reverse", input: ExecutionInput) {
+    const data = await json<GoogleGeocodeResponse>(
+      "google",
+      "https://maps.googleapis.com/maps/api",
+      "/geocode/json",
+      {
+        key: googleKey,
+        language: "es-419",
+        region: "ar",
+        ...(kind === "reverse"
+          ? { latlng: `${input.lat},${input.lng}` }
+          : {
+              address: [input.query, input.city, input.province, input.postcode]
+                .filter(Boolean)
+                .join(", "),
+              components: "country:AR",
+            }),
+      },
+    );
+    // Google answers HTTP 200 with a status; anything but OK/ZERO_RESULTS
+    // (quota, denied key, billing) makes the free sources answer instead.
+    if (data.status === "ZERO_RESULTS") return [];
+    if (data.status !== "OK" || !Array.isArray(data.results))
+      throw new GeocodingError("provider_unavailable", 503);
+    return data.results.map((r) => {
+      const part = (type: string, short = false) => {
+        const c = r.address_components?.find((a) => a.types?.includes(type));
+        return short ? c?.short_name : c?.long_name;
+      };
+      if (part("country", true) !== "AR") return null;
+      const locationType = r.geometry?.location_type;
+      const number = part("street_number");
+      const street = part("route");
+      return candidate("google", {
+        lat: r.geometry?.location?.lat,
+        lng: r.geometry?.location?.lng,
+        street,
+        number,
+        city:
+          part("locality") ||
+          part("sublocality") ||
+          part("administrative_area_level_2"),
+        province: part("administrative_area_level_1"),
+        postcode: part("postal_code"),
+        label: r.formatted_address,
+        precision:
+          r.types?.includes("intersection")
+            ? "intersection"
+            : locationType === "ROOFTOP" && number
+              ? "address"
+              : locationType === "RANGE_INTERPOLATED" && number
+                ? "interpolated"
+                : street
+                  ? "street"
+                  : r.types?.includes("administrative_area_level_1")
+                    ? "region"
+                    : "locality",
+      });
+    });
+  }
   async function catalog(
     kind: "provinces" | "localities",
     input: { query: string; province: string },
@@ -845,6 +930,64 @@ export function createGeocoder(options: Options = {}): Geocoder {
     kind: Operation,
     input: ExecutionInput,
   ): Promise<Result & { predictions?: Suggestions["predictions"] }> {
+    // Google is the primary source when configured. Partial autocomplete does
+    // not spend it; free sources answer when it fails, finds nothing or the
+    // daily budget is spent, exactly as without a key.
+    let googleStatus: { name: string; status: string } | null = null;
+    if (googleKey && (kind !== "suggest" || input.number)) {
+      try {
+        const found = (
+          await google(kind === "reverse" ? "reverse" : "search", input)
+        ).filter(present);
+        googleStatus = { name: "google", status: "ok" };
+        if (found.length) {
+          const candidates =
+            kind === "reverse"
+              ? found.map((r) => ({
+                  ...r,
+                  confidence: "low" as const,
+                  warnings: ["confirm_pin"],
+                  score: r.precision === "address" ? 20 : 10,
+                }))
+              : // Google normalises names ("Ing. Rotta" -> "Dr. Ángel Rotta"):
+                // keep its matches, flagged by rank() when names differ.
+                rank(found, input);
+          const located = candidates.filter(
+            (r): r is Ranked & Candidate => coordinates(r.lat, r.lng) !== null,
+          );
+          return {
+            ...(kind === "suggest"
+              ? {
+                  predictions: located.map((r) => ({
+                    ...r,
+                    ...prediction(r.provider, {
+                      ...r.address,
+                      lat: r.lat,
+                      lng: r.lng,
+                      label: r.label,
+                      precision: r.precision,
+                    })!,
+                  })),
+                }
+              : {}),
+            status: located.length ? "ok" : "not_found",
+            candidates: located,
+            providers: [googleStatus],
+            requiresConfirmation: true,
+            warnings: located.length ? [] : ["select_on_map"],
+          };
+        }
+      } catch (error) {
+        googleStatus = {
+          name: "google",
+          status:
+            error instanceof GeocodingError &&
+            error.code === "provider_budget_exhausted"
+              ? "budget_exhausted"
+              : "unavailable",
+        };
+      }
+    }
     const tasks: [string, () => Promise<(Unranked | null)[]>][] = [];
     if (kind === "search" || kind === "suggest") {
       if (georefUrl)
@@ -984,10 +1127,13 @@ export function createGeocoder(options: Options = {}): Geocoder {
       tasks.push(["photon", run]);
       settled.push(...(await Promise.allSettled([run()])));
     }
-    const providers = tasks.map(([name], i) => ({
-      name,
-      status: settled[i].status === "fulfilled" ? "ok" : "unavailable",
-    }));
+    const providers = [
+      ...(googleStatus ? [googleStatus] : []),
+      ...tasks.map(([name], i) => ({
+        name,
+        status: settled[i].status === "fulfilled" ? "ok" : "unavailable",
+      })),
+    ];
     const found = settled
       .flatMap((r) => (r.status === "fulfilled" ? r.value : []))
       .filter(present);
@@ -1005,7 +1151,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
             }))
             .sort((a, b) => b.score - a.score);
     const unavailable =
-      !tasks.length || providers.every((p) => p.status !== "ok");
+      !providers.length || providers.every((p) => p.status !== "ok");
     return {
       ...(kind === "suggest"
         ? {
@@ -1097,6 +1243,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
     providers: () => ({
       providers: (
         [
+          ["google", Boolean(googleKey), "Argentina (principal)"],
           ["georef", Boolean(georefUrl), "Argentina"],
           ["pelias", Boolean(peliasUrl), "Según instancia configurada"],
           ["maptiler", Boolean(maptilerKey), "Argentina"],
