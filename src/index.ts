@@ -317,6 +317,13 @@ function distinct<T extends Unranked>(results: T[]): T[] {
     if (
       kept.some((k) => {
         const q = coordinates(k.lat, k.lng);
+        if (
+          r.address.number &&
+          r.address.number === k.address.number &&
+          comparable(r.address.street) === comparable(k.address.street) &&
+          comparable(r.address.city) === comparable(k.address.city)
+        )
+          return true;
         if (!p || !q) return !p && !q && k.label === r.label;
         return (
           Math.abs(q.lat - p.lat) < 0.0004 &&
@@ -900,19 +907,28 @@ export function createGeocoder(options: Options = {}): Geocoder {
         return null;
       const locationType = r.geometry?.location_type;
       const number = part("street_number");
-      const street = part("route");
+      // Google abbreviates numbered streets ("C. 59"): show them in full.
+      const street = part("route")?.replace(/^C\.\s*/i, "Calle ");
+      const city =
+        part("locality") ||
+        part("sublocality") ||
+        part("administrative_area_level_2");
+      const province = provinceName(part("administrative_area_level_1"));
+      // "Calle 59 1047, La Plata, Buenos Aires" instead of the postal format
+      // ("C. 59 1047, B1900BTO La Plata, Provincia de Buenos Aires, Argentina").
+      const label =
+        [[street, number].filter(Boolean).join(" "), city, province]
+          .filter(Boolean)
+          .join(", ") || r.formatted_address;
       return candidate("google", {
         lat: r.geometry?.location?.lat,
         lng: r.geometry?.location?.lng,
         street,
         number,
-        city:
-          part("locality") ||
-          part("sublocality") ||
-          part("administrative_area_level_2"),
-        province: part("administrative_area_level_1"),
+        city,
+        province,
         postcode: part("postal_code"),
-        label: r.formatted_address,
+        label,
         precision:
           r.types?.includes("intersection")
             ? "intersection"
@@ -1220,14 +1236,24 @@ export function createGeocoder(options: Options = {}): Geocoder {
         input.city &&
         input.number
       ) {
-        try {
-          pool.push(
-            ...rank(await georef({ ...input, city: "" }), input).filter(
+        // Google may spell the street differently ("Ing. Rotta" is
+        // "Dr. Ángel C. Rotta"): try its name too.
+        const names = [
+          input.street,
+          ...googleFirst.map((r) => r.address.street).filter(Boolean),
+        ].filter((n, i, all) => all.findIndex((o) => comparable(o) === comparable(n)) === i);
+        for (const street of names) {
+          if (distinct(pool).length >= MIN_RESULTS) break;
+          const alike = { ...input, street, query: [street, input.number].join(" ") };
+          try {
+            const extra = rank(await georef({ ...alike, city: "" }), alike).filter(
               (r) => !r.warnings.includes("street_mismatch"),
-            ),
-          );
-        } catch {
-          // Optional extra choices; the answer stands without them.
+            );
+            const missing = MIN_RESULTS - distinct(pool).length;
+            pool.push(...distinct([...pool, ...extra]).slice(distinct(pool).length, distinct(pool).length + missing));
+          } catch {
+            // Optional extra choices; the answer stands without them.
+          }
         }
       }
       candidates.splice(0, candidates.length, ...distinct(pool));
