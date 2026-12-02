@@ -124,6 +124,7 @@ Estos límites son por proceso: al escalar réplicas necesitás límites/cache c
 | `PHOTON_URL`       | Sin configurar                                                                  |
 | `GEOAPIFY_API_KEY` | Sin configurar                                                                  |
 | `GOOGLE_MAPS_API_KEY` / `GOOGLE_MAPS_API_KEY_FILE` | Sin configurar. Con clave, Google es la fuente principal |
+| `REQUESTS_PER_MINUTE` | `40` por IP; subilo si un único backend propio consulta en nombre de muchos usuarios |
 | `GOOGLE_DAILY_LIMIT` | `1000` consultas a Google por proceso y día UTC                              |
 | `ALLOWED_ORIGINS`  | Sin CORS entre orígenes; lista separada por comas                               |
 

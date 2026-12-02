@@ -23,6 +23,11 @@ const handler = createHandler({
       ? false
       : process.env.USIG_URL || undefined,
   photonUrl: process.env.PHOTON_URL,
+  // Behind a single trusted caller (e.g. a storefront backend) raise the
+  // per-IP limit; public deployments keep the conservative default.
+  requestsPerMinute: process.env.REQUESTS_PER_MINUTE
+    ? Number(process.env.REQUESTS_PER_MINUTE)
+    : undefined,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || "")
     .split(",")
     .filter(Boolean),
