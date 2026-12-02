@@ -159,6 +159,23 @@ export function normalizeInput(value: unknown): NormalizedInput {
     .filter(Boolean);
   let street = parts.shift() || "";
   let number = text(raw.number);
+  // "Alem 341 Monte Grande": without commas, words after the door number are
+  // the locality (not "loc 8", "esquina Mitre", "km 3"...).
+  const trailing = street.match(
+    /^(.+?\s\d{1,6}(?:\s*bis)?)\s+([^\d\s][^\d]*)$/i,
+  );
+  if (
+    trailing &&
+    !/^(calle|ruta(?: nacional| provincial)?|rn|rp|avenida|av\.?)\s+\d+$/i.test(
+      trailing[1],
+    ) &&
+    !/^(loc(al)?|of(icina)?|pb|esq(uina)?|entre|e\/|y|km|torre|casa|lote|mz|manzana|block|monoblock|barrio|b[°º]|uf|n[°º]|nro)\b/i.test(
+      trailing[2],
+    )
+  ) {
+    street = trailing[1];
+    parts.unshift(trailing[2].trim());
+  }
   const parsed = street.match(/^(.+?)\s+(\d{1,6}(?:\s*bis)?)$/i);
   // Do not interpret a street called “Calle 12”, “Ruta 3” or “9 de Julio” as a door number.
   if (

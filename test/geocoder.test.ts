@@ -52,6 +52,15 @@ test("Argentina aliases, numbered streets, dates, separated number, apartment pr
     "Buenos Aires",
   );
   assert.throws(() => normalizeInput({ query: "a".repeat(241) }));
+  const loose = normalizeInput({ query: "Alem 341 monte grande" });
+  assert.deepEqual([loose.street, loose.number, loose.city], ["Alem", "341", "monte grande"]);
+  const withProvince = normalizeInput({ query: "Alem 341 Monte Grande, Buenos Aires" });
+  assert.deepEqual([withProvince.city, withProvince.province], ["Monte Grande", "Buenos Aires"]);
+  assert.equal(normalizeInput({ query: "Alem 341 loc 8" }).city, "");
+  assert.equal(normalizeInput({ query: "Calle 12 La Plata" }).city, "");
+  const numbered = normalizeInput({ query: "Calle 12 1234 La Plata" });
+  assert.deepEqual([numbered.street, numbered.number, numbered.city], ["Calle 12", "1234", "La Plata"]);
+  assert.equal(normalizeInput({ query: "9 de Julio 450" }).city, "");
 });
 test("null, empty, zero, swapped and foreign coordinates are never map locations", () => {
   for (const [a, b] of [
