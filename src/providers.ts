@@ -103,3 +103,22 @@ export interface MapTilerResponse {
     context?: MapTilerContext[];
   }[];
 }
+
+export interface GoogleGeocodeResponse {
+  status?: string;
+  results?: {
+    formatted_address?: string;
+    place_id?: string;
+    partial_match?: boolean;
+    types?: string[];
+    geometry?: {
+      location?: { lat?: unknown; lng?: unknown };
+      location_type?: string;
+    };
+    address_components?: {
+      long_name?: string;
+      short_name?: string;
+      types?: string[];
+    }[];
+  }[];
+}

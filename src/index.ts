@@ -7,6 +7,7 @@ import type {
   GeoapifyResponse,
   PeliasResponse,
   MapTilerResponse,
+  GoogleGeocodeResponse,
 } from "./providers";
 import type {
   Options,
@@ -44,6 +45,10 @@ type Operation = "search" | "suggest" | "reverse";
 type ExecutionInput = NormalizedInput & Partial<Point>;
 
 export const ATTRIBUTIONS = {
+  google: {
+    name: "Google",
+    url: "https://www.google.com/intl/es-419_ar/help/terms_maps/",
+  },
   pelias: {
     name: "Pelias · fuentes de la instancia configurada",
     url: "https://pelias.io/",
@@ -95,10 +100,13 @@ const comparable = (v: unknown) =>
     .replace(/\s+/g, " ")
     .trim();
 const isCaba = (v: unknown) =>
-  /^(caba|capital federal|ciudad autonoma de buenos aires|ciudad de buenos aires|02)$/.test(
+  /^(caba|capital federal|(ciudad|cdad\.?) autonoma de buenos aires|ciudad de buenos aires|02)$/.test(
     fold(v),
   );
 function provinceName(v: unknown) {
+  // Google spells provinces as "Provincia de Córdoba".
+  if (/^provincia de /i.test(text(v)))
+    return provinceName(text(v).replace(/^provincia de /i, ""));
   if (
     fold(v).startsWith("tierra del fuego") ||
     fold(v) === "tdf" ||
@@ -151,6 +159,23 @@ export function normalizeInput(value: unknown): NormalizedInput {
     .filter(Boolean);
   let street = parts.shift() || "";
   let number = text(raw.number);
+  // "Alem 341 Monte Grande": without commas, words after the door number are
+  // the locality (not "loc 8", "esquina Mitre", "km 3"...).
+  const trailing = street.match(
+    /^(.+?\s\d{1,6}(?:\s*bis)?)\s+([^\d\s][^\d]*)$/i,
+  );
+  if (
+    trailing &&
+    !/^(calle|ruta(?: nacional| provincial)?|rn|rp|avenida|av\.?)\s+\d+$/i.test(
+      trailing[1],
+    ) &&
+    !/^(loc(al)?|of(icina)?|pb|esq(uina)?|entre|e\/|y|km|torre|casa|lote|mz|manzana|block|monoblock|barrio|b[°º]|uf|n[°º]|nro)\b/i.test(
+      trailing[2],
+    )
+  ) {
+    street = trailing[1];
+    parts.unshift(trailing[2].trim());
+  }
   const parsed = street.match(/^(.+?)\s+(\d{1,6}(?:\s*bis)?)$/i);
   // Do not interpret a street called “Calle 12”, “Ruta 3” or “9 de Julio” as a door number.
   if (
@@ -281,6 +306,35 @@ function prediction(
       postcode: address.postcode,
     },
   };
+}
+/** Choices offered per search when the sources have them. */
+export const MIN_RESULTS = 3;
+/** Drop repeats of the same place (within ~40 m), keeping the first. */
+function distinct<T extends Unranked>(results: T[]): T[] {
+  const kept: T[] = [];
+  for (const r of results) {
+    const p = coordinates(r.lat, r.lng);
+    if (
+      kept.some((k) => {
+        const q = coordinates(k.lat, k.lng);
+        if (
+          r.address.number &&
+          r.address.number === k.address.number &&
+          comparable(r.address.street) === comparable(k.address.street) &&
+          comparable(r.address.city) === comparable(k.address.city)
+        )
+          return true;
+        if (!p || !q) return !p && !q && k.label === r.label;
+        return (
+          Math.abs(q.lat - p.lat) < 0.0004 &&
+          Math.abs(q.lng - p.lng) < 0.0004 * 1.2
+        );
+      })
+    )
+      continue;
+    kept.push(r);
+  }
+  return kept;
 }
 export function rank(
   results: (Unranked | null)[],
@@ -421,6 +475,12 @@ export function createGeocoder(options: Options = {}): Geocoder {
   const geoapifyKey = options.geoapifyKey || null;
   const peliasUrl = options.peliasUrl || null;
   const maptilerKey = options.maptilerKey || null;
+  const googleKey = options.googleKey || null;
+  const googleDailyLimit = Number.isFinite(options.googleDailyLimit)
+    ? Math.max(0, options.googleDailyLimit!)
+    : 1000;
+  let googleDay = -1,
+    googleCalls = 0;
   const photonUrl = options.photonUrl || null; // Own installation or explicitly permitted provider.
   const publicPhoton =
     photonUrl && new URL(photonUrl).hostname === "photon.komoot.io";
@@ -447,6 +507,18 @@ export function createGeocoder(options: Options = {}): Geocoder {
     params: Record<string, string | number | null | undefined>,
   ): Promise<T> {
     if (!base) throw new GeocodingError("provider_unavailable", 503);
+    if (provider === "google") {
+      // Spend control: past the daily budget the free sources answer alone.
+      // Checked before the rate gate so an exhausted budget adds no latency.
+      const day = Math.floor(Date.now() / 86400000);
+      if (day !== googleDay) {
+        googleDay = day;
+        googleCalls = 0;
+      }
+      if (googleCalls >= googleDailyLimit)
+        throw new GeocodingError("provider_budget_exhausted", 503);
+      googleCalls++;
+    }
     const deadline = Date.now() + timeoutMs;
     const gate = gates.get(provider) || { next: 0, waiting: 0 };
     if (gate.waiting >= 12) throw new GeocodingError("provider_busy", 503);
@@ -476,7 +548,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
           Accept: "application/json",
           "User-Agent":
             options.userAgent ||
-            "direcciones-ar/0.4 (https://github.com/franmelx/direcciones-ar)",
+            "direcciones-ar/0.5 (https://github.com/franmelx/direcciones-ar)",
         },
         signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
         redirect: "error",
@@ -796,6 +868,82 @@ export function createGeocoder(options: Options = {}): Geocoder {
       });
     });
   }
+  async function google(kind: "search" | "reverse", input: ExecutionInput) {
+    const data = await json<GoogleGeocodeResponse>(
+      "google",
+      "https://maps.googleapis.com/maps/api",
+      "/geocode/json",
+      {
+        key: googleKey,
+        language: "es-419",
+        region: "ar",
+        ...(kind === "reverse"
+          ? { latlng: `${input.lat},${input.lng}` }
+          : {
+              address: [input.query, input.city, input.province, input.postcode]
+                .filter(Boolean)
+                .join(", "),
+              components: "country:AR",
+            }),
+      },
+    );
+    // Google answers HTTP 200 with a status; anything but OK/ZERO_RESULTS
+    // (quota, denied key, billing) makes the free sources answer instead.
+    if (data.status === "ZERO_RESULTS") return [];
+    if (data.status !== "OK" || !Array.isArray(data.results))
+      throw new GeocodingError("provider_unavailable", 503);
+    return data.results.map((r) => {
+      const part = (type: string, short = false) => {
+        const c = r.address_components?.find((a) => a.types?.includes(type));
+        return short ? c?.short_name : c?.long_name;
+      };
+      if (part("country", true) !== "AR") return null;
+      // "Argentina" as a whole is Google's answer when it found nothing useful.
+      if (
+        r.types?.includes("country") ||
+        !(part("route") || part("locality") || part("sublocality") ||
+          part("administrative_area_level_2") || part("administrative_area_level_1"))
+      )
+        return null;
+      const locationType = r.geometry?.location_type;
+      const number = part("street_number");
+      // Google abbreviates numbered streets ("C. 59"): show them in full.
+      const street = part("route")?.replace(/^C\.\s*/i, "Calle ");
+      const city =
+        part("locality") ||
+        part("sublocality") ||
+        part("administrative_area_level_2");
+      const province = provinceName(part("administrative_area_level_1"));
+      // "Calle 59 1047, La Plata, Buenos Aires" instead of the postal format
+      // ("C. 59 1047, B1900BTO La Plata, Provincia de Buenos Aires, Argentina").
+      const label =
+        [[street, number].filter(Boolean).join(" "), city, province]
+          .filter(Boolean)
+          .join(", ") || r.formatted_address;
+      return candidate("google", {
+        lat: r.geometry?.location?.lat,
+        lng: r.geometry?.location?.lng,
+        street,
+        number,
+        city,
+        province,
+        postcode: part("postal_code"),
+        label,
+        precision:
+          r.types?.includes("intersection")
+            ? "intersection"
+            : locationType === "ROOFTOP" && number
+              ? "address"
+              : locationType === "RANGE_INTERPOLATED" && number
+                ? "interpolated"
+                : street
+                  ? "street"
+                  : r.types?.includes("administrative_area_level_1")
+                    ? "region"
+                    : "locality",
+      });
+    });
+  }
   async function catalog(
     kind: "provinces" | "localities",
     input: { query: string; province: string },
@@ -845,6 +993,70 @@ export function createGeocoder(options: Options = {}): Geocoder {
     kind: Operation,
     input: ExecutionInput,
   ): Promise<Result & { predictions?: Suggestions["predictions"] }> {
+    // Google is the primary source when configured. Partial autocomplete does
+    // not spend it; free sources answer when it fails, finds nothing or the
+    // daily budget is spent, exactly as without a key.
+    let googleStatus: { name: string; status: string } | null = null;
+    // Google answers alone when it gives enough choices; otherwise its
+    // matches go first and the free sources complete the list.
+    let googleFirst: (Ranked & Candidate)[] = [];
+    if (googleKey && (kind !== "suggest" || input.number)) {
+      try {
+        const found = (
+          await google(kind === "reverse" ? "reverse" : "search", input)
+        ).filter(present);
+        googleStatus = { name: "google", status: "ok" };
+        if (found.length) {
+          const candidates =
+            kind === "reverse"
+              ? found.map((r) => ({
+                  ...r,
+                  confidence: "low" as const,
+                  warnings: ["confirm_pin"],
+                  score: r.precision === "address" ? 20 : 10,
+                }))
+              : // Google normalises names ("Ing. Rotta" -> "Dr. Ángel Rotta"):
+                // keep its matches, flagged by rank() when names differ.
+                rank(found, input);
+          const located = candidates.filter(
+            (r): r is Ranked & Candidate => coordinates(r.lat, r.lng) !== null,
+          );
+          // Everything discarded (e.g. another province): ask the free sources.
+          if (located.length && kind !== "reverse" && located.length < MIN_RESULTS)
+            googleFirst = located;
+          else if (located.length) return {
+            ...(kind === "suggest"
+              ? {
+                  predictions: located.map((r) => ({
+                    ...r,
+                    ...prediction(r.provider, {
+                      ...r.address,
+                      lat: r.lat,
+                      lng: r.lng,
+                      label: r.label,
+                      precision: r.precision,
+                    })!,
+                  })),
+                }
+              : {}),
+            status: "ok",
+            candidates: located,
+            providers: [googleStatus],
+            requiresConfirmation: true,
+            warnings: [],
+          };
+        }
+      } catch (error) {
+        googleStatus = {
+          name: "google",
+          status:
+            error instanceof GeocodingError &&
+            error.code === "provider_budget_exhausted"
+              ? "budget_exhausted"
+              : "unavailable",
+        };
+      }
+    }
     const tasks: [string, () => Promise<(Unranked | null)[]>][] = [];
     if (kind === "search" || kind === "suggest") {
       if (georefUrl)
@@ -984,10 +1196,13 @@ export function createGeocoder(options: Options = {}): Geocoder {
       tasks.push(["photon", run]);
       settled.push(...(await Promise.allSettled([run()])));
     }
-    const providers = tasks.map(([name], i) => ({
-      name,
-      status: settled[i].status === "fulfilled" ? "ok" : "unavailable",
-    }));
+    const providers = [
+      ...(googleStatus ? [googleStatus] : []),
+      ...tasks.map(([name], i) => ({
+        name,
+        status: settled[i].status === "fulfilled" ? "ok" : "unavailable",
+      })),
+    ];
     const found = settled
       .flatMap((r) => (r.status === "fulfilled" ? r.value : []))
       .filter(present);
@@ -1004,8 +1219,50 @@ export function createGeocoder(options: Options = {}): Geocoder {
               score: r.precision === "region" ? 0 : 10,
             }))
             .sort((a, b) => b.score - a.score);
+    if (kind !== "reverse") {
+      // A Google door in the requested locality leads; a Google street or
+      // area (or another locality) goes after the free sources' doors.
+      const precise = (r: Ranked) =>
+        ["address", "interpolated", "intersection"].includes(r.precision) &&
+        !r.warnings.includes("city_mismatch");
+      const pool: Ranked[] = [
+        ...googleFirst.filter(precise),
+        ...candidates,
+        ...googleFirst.filter((r) => !precise(r)),
+      ];
+      // Still short: the same street and door in other localities, after
+      // the matches (flagged city_mismatch), so the user can pick.
+      if (
+        distinct(pool).length < MIN_RESULTS &&
+        kind === "search" &&
+        georefUrl &&
+        input.city &&
+        input.number
+      ) {
+        // Google may spell the street differently ("Ing. Rotta" is
+        // "Dr. Ángel C. Rotta"): try its name too.
+        const names = [
+          input.street,
+          ...googleFirst.map((r) => r.address.street).filter(Boolean),
+        ].filter((n, i, all) => all.findIndex((o) => comparable(o) === comparable(n)) === i);
+        for (const street of names) {
+          if (distinct(pool).length >= MIN_RESULTS) break;
+          const alike = { ...input, street, query: [street, input.number].join(" ") };
+          try {
+            const extra = rank(await georef({ ...alike, city: "" }), alike).filter(
+              (r) => !r.warnings.includes("street_mismatch"),
+            );
+            const missing = MIN_RESULTS - distinct(pool).length;
+            pool.push(...distinct([...pool, ...extra]).slice(distinct(pool).length, distinct(pool).length + missing));
+          } catch {
+            // Optional extra choices; the answer stands without them.
+          }
+        }
+      }
+      candidates.splice(0, candidates.length, ...distinct(pool));
+    }
     const unavailable =
-      !tasks.length || providers.every((p) => p.status !== "ok");
+      !providers.length || providers.every((p) => p.status !== "ok");
     return {
       ...(kind === "suggest"
         ? {
@@ -1032,7 +1289,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
       providers,
       requiresConfirmation: true,
       warnings: [
-        ...(providers.some((p) => p.status !== "ok")
+        ...(providers.some((p) => p.status === "unavailable")
           ? ["partial_provider_failure"]
           : []),
         ...(!candidates.length ? ["select_on_map"] : []),
@@ -1054,8 +1311,15 @@ export function createGeocoder(options: Options = {}): Geocoder {
     if (pending.size >= 32) throw new GeocodingError("service_busy", 503);
     const request = run()
       .then((value) => {
+        // Google Maps Platform terms forbid caching its content: only
+        // answers from the free sources are kept.
+        const fromGoogle =
+          "providers" in value &&
+          value.providers.some((p) => p.name === "google" && p.status === "ok") &&
+          ("candidates" in value ? value.candidates.some((c) => c.provider === "google") : false);
         if (
           value.status !== "unavailable" &&
+          !fromGoogle &&
           !value.warnings?.includes("partial_provider_failure")
         ) {
           if (cache.size >= (options.cacheSize ?? 300))
@@ -1097,6 +1361,7 @@ export function createGeocoder(options: Options = {}): Geocoder {
     providers: () => ({
       providers: (
         [
+          ["google", Boolean(googleKey), "Argentina (principal)"],
           ["georef", Boolean(georefUrl), "Argentina"],
           ["pelias", Boolean(peliasUrl), "Según instancia configurada"],
           ["maptiler", Boolean(maptilerKey), "Argentina"],

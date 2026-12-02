@@ -123,6 +123,9 @@ Estos límites son por proceso: al escalar réplicas necesitás límites/cache c
 | `USIG_URL`         | `https://servicios.usig.buenosaires.gob.ar/normalizar/`; `disabled` para apagar |
 | `PHOTON_URL`       | Sin configurar                                                                  |
 | `GEOAPIFY_API_KEY` | Sin configurar                                                                  |
+| `GOOGLE_MAPS_API_KEY` / `GOOGLE_MAPS_API_KEY_FILE` | Sin configurar. Con clave, Google es la fuente principal |
+| `REQUESTS_PER_MINUTE` | `40` por IP; subilo si un único backend propio consulta en nombre de muchos usuarios |
+| `GOOGLE_DAILY_LIMIT` | `1000` consultas a Google por proceso y día UTC                              |
 | `ALLOWED_ORIGINS`  | Sin CORS entre orígenes; lista separada por comas                               |
 
 La API no tiene autenticación de aplicación. Si exponés una instancia, agregá HTTPS, límites globales y autenticación según el uso. No habilites CORS abierto por defecto. El código funciona localmente sin tocar bases de datos.
@@ -143,6 +146,16 @@ Es una prueba **optativa con consultas reales**, no forma parte de `npm test`. S
 
 Informe de la muestra ejecutada: [AMBA, 6 de septiembre de 2026](reports/amba-2026-09-06.md).
 
+
+## Google como fuente principal (opcional)
+
+Con `GOOGLE_MAPS_API_KEY` (o `GOOGLE_MAPS_API_KEY_FILE`, para un secreto de Docker) se consulta primero la [Geocoding API de Google](https://developers.google.com/maps/documentation/geocoding) para `/search` y `/reverse`, restringida a Argentina (`components=country:AR`, `region=ar`, `language=es-419`). Si Google responde con resultados, se devuelven solo esos; si no encuentra nada, falla (clave denegada, facturación, cuota, error HTTP) o se agotó `GOOGLE_DAILY_LIMIT`, responden Georef, USIG y los demás proveedores configurados, igual que sin clave. `providers` informa el estado de Google (`ok`, `unavailable` o `budget_exhausted`).
+
+- Precisión: `ROOFTOP` con altura es `address`; `RANGE_INTERPOLATED` es `interpolated`; centro de calle es `street`; el resto, `locality`/`region`. Siempre `requiresConfirmation: true`.
+- Google normaliza nombres («Ingeniero Rotta» puede volver como «Dr. Ángel Rotta»): esos resultados se conservan con `street_mismatch`/`street_partial_match` y confianza baja para que la persona confirme.
+- El autocompletado parcial (sin altura) no consulta Google, para no gastar en cada tecla.
+- La clave solo viaja del servidor a Google: no aparece en respuestas ni en `/providers`. Restringila a la Geocoding API y, si se puede, a la IP del servidor.
+- **Términos de Google Maps Platform:** los resultados de Google no se pueden mostrar sobre un mapa que no sea de Google. Si el cliente muestra el punto en un mapa, usá un mapa de Google (por ejemplo, Leaflet con [GoogleMutant](https://gitlab.com/IvanSanchez/Leaflet.GridLayer.GoogleMutant) sobre la Maps JavaScript API). El caché en memoria dura 5 minutos.
 
 ## Comparación entre fuentes y proveedores adicionales
 

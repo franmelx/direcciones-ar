@@ -251,7 +251,7 @@ export const spec = {
               type: "object",
               properties: {
                 name: string,
-                status: { enum: ["ok", "unavailable"] },
+                status: { enum: ["ok", "unavailable", "budget_exhausted"] },
               },
             },
           },

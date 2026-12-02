@@ -2,7 +2,17 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHandler } from "./http";
+// Secrets may come from a file (Docker/Swarm secret) instead of the environment.
+const secret = (name: string) => {
+  const file = process.env[`${name}_FILE`];
+  if (file) return fs.readFileSync(file, "utf8").trim() || undefined;
+  return process.env[name]?.trim() || undefined;
+};
 const handler = createHandler({
+  googleKey: secret("GOOGLE_MAPS_API_KEY"),
+  googleDailyLimit: process.env.GOOGLE_DAILY_LIMIT
+    ? Number(process.env.GOOGLE_DAILY_LIMIT)
+    : undefined,
   peliasUrl: process.env.PELIAS_URL || undefined,
   peliasKey: process.env.PELIAS_API_KEY || undefined,
   maptilerKey: process.env.MAPTILER_API_KEY || undefined,
@@ -13,6 +23,11 @@ const handler = createHandler({
       ? false
       : process.env.USIG_URL || undefined,
   photonUrl: process.env.PHOTON_URL,
+  // Behind a single trusted caller (e.g. a storefront backend) raise the
+  // per-IP limit; public deployments keep the conservative default.
+  requestsPerMinute: process.env.REQUESTS_PER_MINUTE
+    ? Number(process.env.REQUESTS_PER_MINUTE)
+    : undefined,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || "")
     .split(",")
     .filter(Boolean),
